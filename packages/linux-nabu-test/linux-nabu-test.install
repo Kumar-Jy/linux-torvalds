@@ -1,0 +1,99 @@
+#!/bin/bash
+#
+# linux-nabu-test.install - backup the working UKI, then build the test UKI.
+#
+#   pre_install / pre_upgrade : copy arch-linux-nabu.efi -> arch-linux-nabu-old.efi
+#   post_install / post_upgrade: build arch-linux-nabu-test.efi only
+#
+# mkinitcpio 42.2 has no per-preset DeviceTree key, so the DTB is passed
+# through /etc/kernel/uki.conf for one mkinitcpio run and restored afterwards.
+
+_tnt_backup_stable() {
+    local src=/boot/efi/EFI/arch/arch-linux-nabu.efi
+    local dst=/boot/efi/EFI/arch/arch-linux-nabu-old.efi
+
+    [[ -f $src ]] || return 0
+    mkdir -p "${dst%/*}"
+    cp -f "$src" "$dst" || return 0
+    echo "linux-nabu-test: backup UKI -> ${dst#/boot/efi}"
+}
+
+_tnt_build_uki() {
+    local kernver uki bak
+
+    kernver=$(readlink -f /boot/vmlinuz-linux-nabu-test 2>/dev/null)
+    kernver=${kernver##*/vmlinuz-}
+    if [[ -z "$kernver" || ! -f "/boot/vmlinuz-${kernver}" ]]; then
+        echo "linux-nabu-test: no kernel image found, skipping UKI" >&2
+        return 0
+    fi
+
+    # Only meaningful on the real device, not inside an image build.
+    if ! mountpoint -q /boot/efi; then
+        echo "linux-nabu-test: /boot/efi not mounted, skipping UKI" >&2
+        return 0
+    fi
+
+    if [[ ! -f /etc/cmdline.d/root.conf ]]; then
+        mkdir -p /etc/cmdline.d
+        printf 'root=PARTLABEL=linux rw systemd.gpt_auto=no fbcon=rotate:1 fw_devlink=permissive acpi=off earlycon mem_sleep_default=s2idle\n' \
+            > /etc/cmdline.d/root.conf
+    fi
+
+    depmod -a "$kernver" 2>/dev/null || true
+
+    uki=/etc/kernel/uki.conf
+    bak=$(mktemp /tmp/uki.conf.XXXXXX)
+    if [[ -f $uki ]]; then
+        cp -f "$uki" "$bak"
+    else
+        rm -f "$bak"
+    fi
+
+    mkdir -p /etc/kernel
+    if [[ -f $uki ]] && grep -q '^DeviceTree=' "$uki"; then
+        sed -i 's|^DeviceTree=.*|DeviceTree=/boot/dtb-linux-nabu-test|' "$uki"
+    elif [[ -f $uki ]] && grep -q '^\[UKI\]' "$uki"; then
+        sed -i '/^\[UKI\]/a DeviceTree=/boot/dtb-linux-nabu-test' "$uki"
+    else
+        printf '[UKI]\nDeviceTree=/boot/dtb-linux-nabu-test\n' > "$uki"
+    fi
+
+    mkinitcpio -p linux-nabu-test
+    local rc=$?
+
+    # Restore the exact previous global config (or remove what we created).
+    if [[ -s $bak ]]; then
+        cat "$bak" > "$uki"
+    else
+        rm -f "$uki"
+    fi
+    rm -f "$bak"
+
+    if [[ $rc -ne 0 ]]; then
+        echo "linux-nabu-test: mkinitcpio failed (rc=$rc)" >&2
+        return $rc
+    fi
+
+    echo
+    echo "  Test kernel  : $kernver"
+    echo "  rEFInd entry : arch-linux-nabu-test.efi"
+    echo "  Fallback     : arch-linux-nabu-old.efi"
+    echo
+}
+
+pre_install()  { _tnt_backup_stable; }
+pre_upgrade()  { _tnt_backup_stable; }
+
+post_install() {
+    _tnt_build_uki
+    if [[ -f /usr/share/linux-nabu-test/buildinfo.txt ]]; then
+        echo "--- build info ---"
+        cat /usr/share/linux-nabu-test/buildinfo.txt
+        echo "------------------"
+    fi
+}
+
+post_upgrade() { _tnt_build_uki; }
+
+pre_remove() { rm -f /boot/efi/EFI/arch/arch-linux-nabu-test.efi; }

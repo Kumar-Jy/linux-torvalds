@@ -1,0 +1,81 @@
+# Maintainer: Kumar-Jy
+# Side-by-side TEST kernel for the Xiaomi Pad 5 (nabu).
+#
+# Packages the artifacts produced by build-remote.sh into a pacman package
+# that lives next to linux-nabu-rc / linux / linux-nabu without conflicting
+# with them or sharing any file, so the working kernel stays as a fallback.
+#
+# Two ways to build the package:
+#   Arch (makepkg)      : makepkg -si
+#   Ubuntu/WSL (no makepkg): ./mkpkg.sh      (uses bsdtar + zstd only)
+
+pkgname=linux-nabu-test
+_dist="${DISTDIR:-$startdir/dist}"
+_krel="$(cat "$_dist/kernel.release" 2>/dev/null || echo 0.0.0-unknown)"
+pkgver="${_krel//-/_}"
+pkgrel=1
+pkgdesc="Side-by-side test kernel for the Xiaomi Pad 5 (nabu)"
+arch=('aarch64')
+url="https://github.com/Kumar-Jy/linux"
+license=('GPL2')
+options=('!strip')
+
+depends=('coreutils' 'kmod' 'mkinitcpio>=0.7' 'ukify' 'zstd')
+optdepends=('linux-firmware-xiaomi-nabu: camera/iris/SLPI firmware')
+
+install=linux-nabu-test.install
+
+source=()
+sha256sums=()
+
+prepare() {
+    local f
+    for f in Image Image.gz sm8150-xiaomi-nabu.dtb modules.tar.zst kernel.release; do
+        if [[ ! -f "$_dist/$f" ]]; then
+            error "missing $_dist/$f -- run build-remote.sh first"
+            return 1
+        fi
+    done
+}
+
+package() {
+    local kernver
+    kernver="$(<"$_dist/kernel.release")"
+
+    msg "Installing test kernel $kernver"
+
+    install -Dm644 "$_dist/Image"    "$pkgdir/boot/vmlinux-$kernver"
+    install -Dm644 "$_dist/Image.gz" "$pkgdir/boot/vmlinuz-$kernver"
+    install -Dm644 "$_dist/sm8150-xiaomi-nabu.dtb" "$pkgdir/boot/dtb-$kernver"
+
+    # Own symlinks only: never touch the stable vmlinuz/dtb-linux-nabu links.
+    ln -s "vmlinuz-$kernver" "$pkgdir/boot/vmlinuz-linux-nabu-test"
+    ln -s "vmlinux-$kernver" "$pkgdir/boot/vmlinux-linux-nabu-test"
+    ln -s "dtb-$kernver"     "$pkgdir/boot/dtb-linux-nabu-test"
+
+    mkdir -p "$pkgdir/usr"
+    tar -I zstd -C "$pkgdir/usr" -xf "$_dist/modules.tar.zst"
+    if [[ ! -d "$pkgdir/usr/lib/modules/$kernver" ]]; then
+        error "modules.tar.zst does not contain lib/modules/$kernver"
+        return 1
+    fi
+    rm -f "$pkgdir/usr/lib/modules/$kernver/build" \
+          "$pkgdir/usr/lib/modules/$kernver/source"
+
+    # Separate preset -> separate UKI -> separate rEFInd entry.
+    # mkinitcpio 42 has no per-preset DeviceTree key, so the install script
+    # injects the DTB through uki.conf for exactly one mkinitcpio run.
+    install -Dm644 /dev/stdin "$pkgdir/etc/mkinitcpio.d/linux-nabu-test.preset" << PRST
+# mkinitcpio preset for the side-by-side test kernel (linux-nabu-test)
+ALL_config="/etc/mkinitcpio.conf"
+ALL_kver="/boot/vmlinuz-linux-nabu-test"
+PRESETS=('default')
+default_uki="/boot/efi/EFI/arch/arch-linux-nabu-test.efi"
+default_cmdline="/etc/cmdline.d/root.conf"
+PRST
+
+    if [[ -f "$_dist/buildinfo.txt" ]]; then
+        install -Dm644 "$_dist/buildinfo.txt" \
+            "$pkgdir/usr/share/linux-nabu-test/buildinfo.txt"
+    fi
+}
